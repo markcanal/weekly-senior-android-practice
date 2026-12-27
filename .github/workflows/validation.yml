@@ -1,0 +1,108 @@
+name: Repository Validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate-structure-and-links:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate required files and session layout
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+
+          root = Path(".")
+          required_root = [
+              "README.md",
+              "CONTRIBUTING.md",
+              "docs/ROADMAP.md",
+              "docs/PROGRESS.md",
+              "docs/ASSESSMENT_RUBRIC.md",
+          ]
+          errors = []
+          for rel in required_root:
+              if not (root / rel).is_file():
+                  errors.append(f"Missing required root file: {rel}")
+
+          sessions = sorted(p for p in root.glob("session-*") if p.is_dir())
+          if not sessions:
+              errors.append("No session-* directories found")
+
+          for session in sessions:
+              for rel in ("README.md", "docs/reviewer-and-solutions.md"):
+                  if not (session / rel).is_file():
+                      errors.append(f"Missing {rel} in {session.name}")
+
+          if errors:
+              print("\n".join(errors))
+              sys.exit(1)
+
+          print(f"Validated {len(sessions)} session directories and required root docs.")
+          PY
+
+      - name: Validate relative Markdown links
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+          code_block_re = re.compile(r"```.*?```", re.DOTALL)
+          errors = []
+
+          for md in sorted(Path(".").rglob("*.md")):
+              text = code_block_re.sub("", md.read_text(encoding="utf-8"))
+              for match in link_re.finditer(text):
+                  target = match.group(1).strip().split("#", 1)[0]
+                  if not target or target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  if target.startswith("file://"):
+                      errors.append(f"Non-portable file:// link in {md}: {target}")
+                      continue
+                  resolved = (md.parent / target).resolve()
+                  if not resolved.exists():
+                      errors.append(f"Broken link in {md}: {target}")
+
+          if errors:
+              print("\n".join(errors))
+              sys.exit(1)
+
+          print("All relative Markdown links resolved successfully.")
+          PY
+
+      - name: Check Kotlin test anti-patterns (static notice)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          sleep_hits = []
+          for kt in sorted(Path(".").rglob("*.kt")):
+              for idx, line in enumerate(kt.read_text(encoding="utf-8").splitlines(), 1):
+                  stripped = line.strip()
+                  if stripped.startswith(("//", "*", "/*")):
+                      continue
+                  if re.search(r"\bThread\.sleep\s*\(", stripped):
+                      sleep_hits.append(f"{kt}:{idx}: {stripped}")
+
+          if sleep_hits:
+              print("Found Thread.sleep calls in Kotlin files:")
+              print("\n".join(sleep_hits))
+              raise SystemExit(1)
+
+          print("No Thread.sleep calls detected in Kotlin sources.")
+          PY

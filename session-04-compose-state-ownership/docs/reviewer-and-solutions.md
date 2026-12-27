@@ -46,17 +46,17 @@ This guide provides tech leads, interviewers, and senior candidates with complet
 ### Task B — Redesigned Screen & Components
 
 Implemented files in `feature/product-search/`:
-- [ProductSearchUiState.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-04-compose-state-ownership/feature/product-search/presentation/ProductSearchUiState.kt): Immutable `ProductSearchUiState` + sealed `SearchContentState` (`Idle`, `Loading`, `Empty`, `Content`, `Error`) + `ProductSearchEffect`.
-- [ProductSearchViewModel.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-04-compose-state-ownership/feature/product-search/presentation/ProductSearchViewModel.kt): Owns search pipeline and `SavedStateHandle`.
-- [ProductSearchRoute.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-04-compose-state-ownership/feature/product-search/presentation/ProductSearchRoute.kt): Uses `collectAsStateWithLifecycle()` and safe effect collection.
-- [ProductSearchScreen.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-04-compose-state-ownership/feature/product-search/presentation/ProductSearchScreen.kt): Stateless UDF screen holding only local `isFilterExpanded` presentation state.
-- [ProductSearchField.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-04-compose-state-ownership/feature/product-search/presentation/components/ProductSearchField.kt), [ProductList.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-04-compose-state-ownership/feature/product-search/presentation/components/ProductList.kt), [ProductSearchContent.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-04-compose-state-ownership/feature/product-search/presentation/components/ProductSearchContent.kt).
+- [ProductSearchUiState.kt](../feature/product-search/presentation/ProductSearchUiState.kt): Immutable `ProductSearchUiState` + sealed `SearchContentState` (`Idle`, `Loading`, `Empty`, `Content`, `Error`) + `ProductSearchEffect`.
+- [ProductSearchViewModel.kt](../feature/product-search/presentation/ProductSearchViewModel.kt): Owns search pipeline and `SavedStateHandle`.
+- [ProductSearchRoute.kt](../feature/product-search/presentation/ProductSearchRoute.kt): Uses `collectAsStateWithLifecycle()` and safe effect collection.
+- [ProductSearchScreen.kt](../feature/product-search/presentation/ProductSearchScreen.kt): Stateless UDF screen holding only local `isFilterExpanded` presentation state.
+- [ProductSearchField.kt](../feature/product-search/presentation/components/ProductSearchField.kt), [ProductList.kt](../feature/product-search/presentation/components/ProductList.kt), [ProductSearchContent.kt](../feature/product-search/presentation/components/ProductSearchContent.kt).
 
 ---
 
 ### Task C — Preventing Stale Responses (`a` [3s] vs `android` [300ms])
 
-- Verified in [ProductSearchViewModelTest.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-04-compose-state-ownership/feature/product-search/test/ProductSearchViewModelTest.kt):
+- Verified in [ProductSearchViewModelTest.kt](../feature/product-search/test/ProductSearchViewModelTest.kt):
   1. `queryFlow` feeds `uiState.query` synchronously (zero typing lag) while also feeding `debounce(300ms)` -> `distinctUntilChanged()` -> `flatMapLatest`.
   2. When `"a"` passes 300ms, `flatMapLatest` launches `searchProductsUseCase("a")`.
   3. Rapid typing `"an" -> "and" -> "android"` absorbs `"an"` and `"and"` inside `debounce`.
@@ -80,7 +80,7 @@ Implemented files in `feature/product-search/`:
 - **`LazyColumn` structure & stable keys:** `items(products, key = { it.id }, contentType = { "product_item" })` gives Compose persistent item identity and slot reuse without composing all 5,000 rows offscreen.
 - **Avoid expensive work in composition:** Pre-format prices (`formattedPrice`) and filter lists on `Dispatchers.Default`/ViewModel rather than instantiating `NumberFormat`, `Regex`, or sorting 5,000 items inside `@Composable` bodies. Mark `Product` `@Immutable`.
 - **Investigating recomposition:** Use **Android Studio Layout Inspector** (live recomposition/skip counters) + **Compose Compiler Metrics** (verify `Product` and `ProductSearchUiState` are marked `stable`) + **Perfetto/Macrobenchmark** on release builds (`R8` enabled; debug builds run unoptimized Compose runtime).
-- **When `derivedStateOf` IS appropriate:** When state read changes far more frequently than the derived condition—e.g., `val showScrollToTop by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex > 2 } }` in [ProductList.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-04-compose-state-ownership/feature/product-search/presentation/components/ProductList.kt). Wrapping simple mappings like `products.size` in `derivedStateOf` adds overhead for zero benefit.
+- **When `derivedStateOf` IS appropriate:** When state read changes far more frequently than the derived condition—e.g., `val showScrollToTop by remember(listState) { derivedStateOf { listState.firstVisibleItemIndex > 2 } }` in [ProductList.kt](../feature/product-search/presentation/components/ProductList.kt). Wrapping simple mappings like `products.size` in `derivedStateOf` adds overhead for zero benefit.
 
 ---
 

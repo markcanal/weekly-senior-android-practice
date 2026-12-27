@@ -155,7 +155,7 @@ fun `failing analytics call does not cancel user profile loading`() = runTest {
 
 ## 3. Deliverable Checklist Verification
 
-- [x] Four tests covering Scenarios A–D in [AuthViewModelTest.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-01-testing-coroutines/src/test/presentation/AuthViewModelTest.kt).
-- [x] Reusable [MainDispatcherRule.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-01-testing-coroutines/src/test/presentation/MainDispatcherRule.kt).
-- [x] Controlled suspend fakes in [AuthFakes.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-01-testing-coroutines/src/test/presentation/fakes/AuthFakes.kt).
-- [x] Architectural strategy in [coroutine-testing-strategy.md](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-01-testing-coroutines/docs/architecture/coroutine-testing-strategy.md).
+- [x] Four tests covering Scenarios A–D in [AuthViewModelTest.kt](../src/test/presentation/AuthViewModelTest.kt).
+- [x] Reusable [MainDispatcherRule.kt](../src/test/presentation/MainDispatcherRule.kt).
+- [x] Controlled suspend fakes in [AuthFakes.kt](../src/test/presentation/fakes/AuthFakes.kt).
+- [x] Architectural strategy in [coroutine-testing-strategy.md](architecture/coroutine-testing-strategy.md).

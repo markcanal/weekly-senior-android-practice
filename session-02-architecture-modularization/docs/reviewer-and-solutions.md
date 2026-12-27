@@ -62,26 +62,26 @@ flowchart TD
 ```
 
 #### Explicit Ownership Rules:
-- **Where repository interfaces belong:** Inside `:core:domain` (e.g., [RewardsRepository.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-02-architecture-modularization/modules/core/domain/src/main/kotlin/com/rewards/core/domain/repository/RewardsRepository.kt)). Being pure Kotlin interfaces, they define *what* the business needs without caring *how* it is fetched or cached.
-- **Where repository implementations belong:** Inside `:data` (e.g., [RewardsRepositoryImpl.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-02-architecture-modularization/modules/data/src/main/kotlin/com/rewards/data/repository/RewardsRepositoryImpl.kt)), marked `internal` so external modules cannot bypass the abstraction.
-- **Which module owns business logic:** Shared or cross-cutting business logic lives in `:core:domain` as pure Kotlin UseCases (e.g., [RedeemRewardUseCase.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-02-architecture-modularization/modules/core/domain/src/main/kotlin/com/rewards/core/domain/usecase/RedeemRewardUseCase.kt)). Feature-exclusive presentation logic lives in the feature's ViewModel.
+- **Where repository interfaces belong:** Inside `:core:domain` (e.g., [RewardsRepository.kt](../modules/core/domain/src/main/kotlin/com/rewards/core/domain/repository/RewardsRepository.kt)). Being pure Kotlin interfaces, they define *what* the business needs without caring *how* it is fetched or cached.
+- **Where repository implementations belong:** Inside `:data` (e.g., [RewardsRepositoryImpl.kt](../modules/data/src/main/kotlin/com/rewards/data/repository/RewardsRepositoryImpl.kt)), marked `internal` so external modules cannot bypass the abstraction.
+- **Which module owns business logic:** Shared or cross-cutting business logic lives in `:core:domain` as pure Kotlin UseCases (e.g., [RedeemRewardUseCase.kt](../modules/core/domain/src/main/kotlin/com/rewards/core/domain/usecase/RedeemRewardUseCase.kt)). Feature-exclusive presentation logic lives in the feature's ViewModel.
 - **How features communicate without depending on each other's implementation:**
-  - **Navigation:** Features expose type-safe route objects and accept navigation lambdas (`onNavigateToCheckout: (String) -> Unit`)—see [RewardsNavigation.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-02-architecture-modularization/modules/feature/rewards/src/main/kotlin/com/rewards/feature/rewards/RewardsNavigation.kt). `:app` wires the lambdas together in [RewardsAppNavigator.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-02-architecture-modularization/modules/app/src/main/kotlin/com/rewards/app/RewardsAppNavigator.kt).
+  - **Navigation:** Features expose type-safe route objects and accept navigation lambdas (`onNavigateToCheckout: (String) -> Unit`)—see [RewardsNavigation.kt](../modules/feature/rewards/src/main/kotlin/com/rewards/feature/rewards/RewardsNavigation.kt). `:app` wires the lambdas together in [RewardsAppNavigator.kt](../modules/app/src/main/kotlin/com/rewards/app/RewardsAppNavigator.kt).
   - **Shared Data:** Features reactively observe shared domain state via `:core:domain` repositories/streams (e.g., observing current user session) rather than querying another feature module directly.
-- **Where Hilt dependency bindings should live:** Inside `:data` alongside the implementation via `@Module @InstallIn(SingletonComponent::class)` with `@Binds` (e.g., [RewardsDataModule.kt](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-02-architecture-modularization/modules/data/src/main/kotlin/com/rewards/data/di/RewardsDataModule.kt)). Because `:app` depends on both `:feature:rewards` and `:data`, Hilt generates the unified Dagger graph at `:app` compile time.
+- **Where Hilt dependency bindings should live:** Inside `:data` alongside the implementation via `@Module @InstallIn(SingletonComponent::class)` with `@Binds` (e.g., [RewardsDataModule.kt](../modules/data/src/main/kotlin/com/rewards/data/di/RewardsDataModule.kt)). Because `:app` depends on both `:feature:rewards` and `:data`, Hilt generates the unified Dagger graph at `:app` compile time.
 
 ---
 
 ### Task C — Representative Gradle Declarations (`implementation` vs `api`)
 
 Reference files created in `modules/`:
-1. **`:feature:rewards`** — [modules/feature/rewards/build.gradle.kts](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-02-architecture-modularization/modules/feature/rewards/build.gradle.kts)
+1. **`:feature:rewards`** — [modules/feature/rewards/build.gradle.kts](../modules/feature/rewards/build.gradle.kts)
    - Uses `implementation(projects.core.domain)` because domain types are injected into `internal`/ViewModel constructors and not exposed as public module APIs consumed by `:app` directly.
    - Uses `api(libs.androidx.navigation.compose)` *only* because `NavGraphBuilder.rewardsScreen(...)` uses `NavGraphBuilder` in its public signature called by `:app`. (If `:feature:rewards` exposed an abstraction-free entry or `:app` depended on navigation directly, `implementation` would suffice.)
-2. **`:data`** — [modules/data/build.gradle.kts](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-02-architecture-modularization/modules/data/build.gradle.kts)
+2. **`:data`** — [modules/data/build.gradle.kts](../modules/data/build.gradle.kts)
    - Uses `implementation(projects.core.domain)` and `implementation(libs.retrofit)` / `implementation(libs.room.runtime)`.
    - Crucially avoids `api(...)` so Retrofit/Room/OkHttp stay strictly encapsulated inside `:data`.
-3. **`:app`** — [modules/app/build.gradle.kts](file:///home/kwan-ai/Documents/github/personal/weekly-senior-android-practice/session-02-architecture-modularization/modules/app/build.gradle.kts)
+3. **`:app`** — [modules/app/build.gradle.kts](../modules/app/build.gradle.kts)
    - Uses `implementation` for `:feature:*`, `:data`, and `:core:*`. Nothing depends on `:app`, so `api` never makes sense here.
 
 ---
