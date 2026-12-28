@@ -22,10 +22,11 @@ If either write inside the local transaction fails, Room rolls back **both** (`I
 
 - `PENDING` → `IN_PROGRESS` (atomic claim with `claim_token` + `owner_instance_id`)
 - `FAILED_RETRYABLE` → `IN_PROGRESS` (after exponential backoff elapses; **reuses identical `operation_id`**)
-- `IN_PROGRESS` → `SYNCED` (ACK matching `claim_token`, clears token/owner, advances `last_synced_operation_seq` & `server_revision`, **never** overwrites `products.quantity`)
-- `IN_PROGRESS` → `FAILED_RETRYABLE` (`IOException`, timeout, HTTP 429/5xx, lost ACK, or `CancellationException` cleanup)
+- `IN_PROGRESS` → `SYNCED` (ACK matching `claim_token`, clears token/owner, advances `last_synced_operation_seq` & `server_revision`, rebases unsubmitted later `PENDING` ops, **never** overwrites `products.quantity`)
+- `IN_PROGRESS` → `FAILED_RETRYABLE` (`IOException`, timeout, HTTP 429/5xx, lost ACK, or `CancellationException`/unexpected error cleanup)
 - `IN_PROGRESS` → `FAILED_PERMANENT` (HTTP 4xx non-conflict rejection; blocks subsequent ops for that product)
-- `IN_PROGRESS` → `CONFLICT` (HTTP 409; stores authoritative `conflict_server_quantity` / `conflict_server_revision`)
+- `IN_PROGRESS` → `CONFLICT` (HTTP 409 from optimistic concurrency revision mismatch or scripted fault; stores authoritative `conflict_server_quantity` / `conflict_server_revision`)
+- `FAILED_PERMANENT` / `CONFLICT` → `DISCARDED` (explicit `DiscardLocalIntent` or `AcceptServerState`; **never** falsely marked `SYNCED`)
 - `IN_PROGRESS` → `PENDING` (startup/owner-aware recovery for abandoned non-active owners only)
 
 ## 3. Deterministic FIFO & Concurrency Guarantees
@@ -53,26 +54,44 @@ A successful HTTP response is **not** required for a server mutation to commit. 
 
 *Caveat:* Exactly-once network delivery does not exist. Production safety requires the real backend to implement an equivalent idempotency key ledger and revision check.
 
-## 6. Explicit Conflict & Permanent Failure Resolution (`P1-010`)
+## 6. Explicit Conflict & Permanent Failure Resolution (`P1-010`, `P1-017`)
 
 `InventorySyncCoordinator.resolveOperation(operationId, action)` supports:
-- `AcceptServerState` (`RES-01`): resolves the blocked op and applies authoritative server quantity/revision when no later local ops exist.
-- `RetryWithCorrectedQuantity(qty)` (`RES-02`): keeps FIFO position, assigns a **new** `operation_id` (avoiding idempotency collision with the rejected payload), clears error/attempt count, and unblocks later ops.
-- `DiscardLocalIntent` (`RES-03`): marks the blocked op resolved and unblocks subsequent pending ops.
+- `AcceptServerState` (`RES-01`): marks the blocked op `DISCARDED` (never `SYNCED`), applies authoritative server quantity/revision when no later unresolved ops exist, and rebases unsubmitted later ops when server revision is known.
+- `RetryWithCorrectedQuantity(qty)` (`RES-02`): keeps FIFO position, assigns a **new** `operation_id` (avoiding idempotency collision with the rejected payload), updates `base_server_revision` to `COALESCE(conflict_server_revision, base_server_revision)`, clears error/attempt count, and unblocks later ops.
+- `DiscardLocalIntent` (`RES-03`, `REG-P1-017`): marks the blocked op `DISCARDED` (never `SYNCED`), reconciles authoritative server state when available and no later unresolved ops exist, or returns `requiresRefresh = true` when authoritative server quantity is unavailable locally.
 
 *Limitation:* A full conflict-resolution UI is out of scope; `observeBlockedQueueStatus()` exposes blocked state to presentation.
 
-## 7. In-Process Scheduling vs Deferred Infrastructure (`P1-006`, `P1-011`, `P2-002`)
+## 7. In-Process Scheduling vs Deferred Infrastructure (`P1-006`, `P1-011`, `P1-014`, `P1-019`, `P2-002`, `P2-009`)
 
 | Capability | Status | Details |
 | :--- | :---: | :--- |
 | Startup while already online | **Implemented & tested** (`SCHED-01`) | `ConnectivityTriggeredSyncScheduler.start()` |
 | Newly persisted local mutation while online | **Implemented & tested** (`SCHED-01`) | `notifyLocalMutation()` |
-| Connectivity restored (`false → true`) | **Implemented & tested** (`IT-06`) | Connectivity treated strictly as scheduling hint |
-| Retry backoff expiration | **Implemented & tested** (`SCHED-01`) | Virtual-time `delay` using injected `Clock` |
+| Connectivity restored (`false → true`) | **Implemented & tested** (`IT-06`, `REG-P1-012`) | Drains all eligible FIFO ops in one pass |
+| Retry backoff expiration | **Implemented & tested** (`SCHED-01`, `REG-P1-019`) | Unowned `FAILED_RETRYABLE` FIFO heads only; no zero-delay loops |
+| Scheduler exception recovery & lifecycle | **Implemented & tested** (`REG-P1-014`, `REG-P2-009`) | Generation-scoped ownership; `triggerManualSync()` permitted while stopped |
 | Trigger coalescing during active sync | **Implemented & tested** | Single coalesced follow-up pass |
 | Durable pending-operation storage | **Implemented & tested** (`IT-12`) | File-backed SQLite close & reopen |
-| Owner-safe interrupted op recovery | **Implemented & tested** (`IT-22`) | Single-process `ActiveSyncOwnerRegistry` |
+| Owner-safe interrupted op recovery | **Implemented & tested** (`IT-22`, `REG-P1-015`) | Explicitly shared single-process `ActiveSyncOwnerRegistry` |
+| Optimistic concurrency (simulated) | **Implemented & tested** (`REG-P1-018`) | `FakeInventoryRemoteDataSource` enforces `baseServerRevision == serverRevision` |
 | `WorkManager` background scheduling | **Deferred** | Not implemented in Session 6 |
 | Multi-process locking | **Out of scope** | `Mutex` + registry protect single-process only |
 | Android OS process-death recovery | **Not claimed** | File-backed DB reopen proves storage durability only |
+
+## 8. PR #1 Review Findings Resolution Matrix
+
+| Finding | Correction | Regression Test |
+| :---: | :--- | :--- |
+| `P1-012` | `while (true)` drain loop in `InventorySyncCoordinator.runSynchronizationPass()` | `IT-13`, `REG-P1-012` |
+| `P1-013` | Persistent refresh sequence in `sync_metadata` row `id = 2` (committed in `id = 1`) | `REG-P1-013` |
+| `P1-014` | Exception cleanup in `ConnectivityTriggeredSyncScheduler.drainTriggers()` + `onSyncError` | `REG-P1-014` |
+| `P1-015` | Removed unsafe default `ActiveSyncOwnerRegistry()` from `InventorySyncCoordinator` | `REG-P1-015` |
+| `P1-016` | Full claim-to-persistence `try/catch` + `NonCancellable` conditional release preserving `operationId` | `REG-P1-016` |
+| `P1-017` | Added `SyncStatus.DISCARDED`, excluded from unresolved queries, added `requiresRefresh` | `RES-01`, `RES-03`, `REG-P1-017` |
+| `P1-018` | Enforced optimistic concurrency in `FakeInventoryRemoteDataSource`; rebase unsubmitted ops on ACK | `REG-P1-018` |
+| `P1-019` | `earliestFutureRetryAt(now)` scoped strictly to unowned `FAILED_RETRYABLE` FIFO heads | `REG-P1-019` |
+| `P2-008` | Isolated `onLocalMutationCommitted` callback errors after DB commit | `REG-P2-008` |
+| `P2-009` | Monotonic generation token across `start`/`stop`/`restart`; documented manual sync when stopped | `REG-P2-009` |
+| `P2-010` | Entire out-of-order stale refresh rejected before inserts or updates | `REG-P2-010` |

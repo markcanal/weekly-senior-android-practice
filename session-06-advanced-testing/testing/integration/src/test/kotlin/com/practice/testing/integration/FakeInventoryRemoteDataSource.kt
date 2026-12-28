@@ -8,19 +8,22 @@ import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 
 /**
- * Simulated remote server living in `:testing:integration` (P2-004).
+ * Simulated remote server living in `:testing:integration` (P2-004, P1-018).
  *
  * Implements an explicit **simulated** server contract:
  * - Tracks `appliedOperations` keyed by `operationId` to model idempotent deduplication.
  * - Maintains monotonic `serverRevision` per product.
+ * - Enforces optimistic concurrency checks when [enforceOptimisticConcurrency] is `true`
+ *   (default): returns HTTP 409 `Conflict` if `operation.baseServerRevision != current.serverRevision`.
  * - Supports fault injection: offline mode, lost acknowledgement (applies mutation THEN throws IOException),
  *   permanent 4xx rejection, HTTP 409 conflict, controllable suspend gates, and custom fetch hooks.
  *
- * NOTE: End-to-end duplicate prevention in production depends on the real backend implementing
- * an equivalent idempotency ledger.
+ * NOTE: End-to-end duplicate prevention and optimistic concurrency in production depend on
+ * the real backend implementing equivalent idempotency and revision-check guarantees.
  */
 class FakeInventoryRemoteDataSource(
-    initialSnapshots: List<RemoteProductSnapshot> = emptyList()
+    initialSnapshots: List<RemoteProductSnapshot> = emptyList(),
+    var enforceOptimisticConcurrency: Boolean = true
 ) : RemoteInventoryDataSource {
 
     private val products = initialSnapshots.associateBy { it.id }.toMutableMap()
@@ -77,6 +80,15 @@ class FakeInventoryRemoteDataSource(
                 code = 404,
                 message = "Product ${operation.productId.value} does not exist on server"
             )
+
+        if (enforceOptimisticConcurrency && operation.baseServerRevision != current.serverRevision) {
+            return RemoteStockUpdateResponse.Conflict(
+                code = 409,
+                serverQuantity = current.quantity,
+                serverRevision = current.serverRevision,
+                message = "Revision mismatch: expected ${operation.baseServerRevision}, current ${current.serverRevision}"
+            )
+        }
 
         val nextRevision = current.serverRevision + 1
         products[operation.productId.value] = current.copy(

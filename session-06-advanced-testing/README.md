@@ -11,7 +11,7 @@
 | :--- | :--- |
 | Learning Status | Material available |
 | Assessment Status | Not assessed |
-| Build / Test Verification | `check verifyArchitectureBoundaries` PASSED (146/146 unit/contract/Robolectric/architecture tests, 0 failed; instrumented `androidTest` not executed — no device/emulator attached) |
+| Build / Test Verification | `check verifyArchitectureBoundaries :data:inventory:compileDebugAndroidTestKotlin` PASSED (89 distinct scenarios / 168 total debug+release executions, 0 failed; instrumented `androidTest` compiled, not executed — no device/emulator attached) |
 
 ---
 

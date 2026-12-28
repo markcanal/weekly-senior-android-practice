@@ -273,9 +273,21 @@ class SyncConcurrencyAndReconciliationTest {
         val opA = repository.updateStock(ProductId("P001"), Quantity(80)) as StockUpdateResult.AcceptedLocally
         val opB = repository.updateStock(ProductId("P001"), Quantity(60)) as StockUpdateResult.AcceptedLocally
 
-        // Sync first pass -> only opA (80) is claimed and acknowledged.
-        val pass1 = coordinator.synchronize(SyncTrigger.MANUAL)
-        assertEquals(1, pass1.syncedCount)
+        // Claim and acknowledge ONLY opA directly so we isolate the older-ACK invariant
+        // (since P1-012 drains both ops in a single synchronize() pass).
+        assertEquals(
+            1,
+            database.pendingOperationDao().tryClaimOperation(opA.operationId, "claim-A", "owner-A", clock.nowEpochMs())
+        )
+        assertTrue(
+            coordinator.applyAcknowledgement(
+                operationId = opA.operationId,
+                operationSequence = opA.sequenceNumber,
+                productId = "P001",
+                claimToken = "claim-A",
+                serverRevision = 2L
+            )
+        )
 
         val opsAfterA = repository.observeSyncOperations().first().associateBy { it.operationId }
         assertEquals(SyncStatus.SYNCED, opsAfterA[opA.operationId]?.status)
@@ -285,7 +297,10 @@ class SyncConcurrencyAndReconciliationTest {
         val localAfterA = (repository.getProducts() as DomainResult.Success).data.first { it.id == ProductId("P001") }
         assertEquals(Quantity(60), localAfterA.quantity)
 
-        // Next sync reconciles opB -> server and local converge at 60.
+        // Advance simulated server to rev 2 to match opA's direct ACK before syncing rebased opB.
+        remote.setServerSnapshot(serverP1.copy(quantity = 80, serverRevision = 2L))
+
+        // Next sync reconciles rebased opB -> server and local converge at 60.
         val pass2 = coordinator.synchronize(SyncTrigger.MANUAL)
         assertEquals(1, pass2.syncedCount)
         assertEquals(60, remote.getServerSnapshot("P001")?.quantity)
@@ -298,11 +313,13 @@ class SyncConcurrencyAndReconciliationTest {
         coordinator.refreshFromRemote()
         val op = repository.updateStock(ProductId("P001"), Quantity(33)) as StockUpdateResult.AcceptedLocally
 
+        val submitted = CompletableDeferred<Unit>()
         val gate = CompletableDeferred<Unit>()
+        remote.onBeforeSubmit = { submitted.complete(Unit) }
         remote.submitGate = gate
 
         val syncJob = async { coordinator.synchronize(SyncTrigger.MANUAL) }
-        runCurrent()
+        submitted.await()
         assertEquals(SyncStatus.IN_PROGRESS, repository.observeSyncOperations().first().single().status)
 
         syncJob.cancel(CancellationException("User left screen"))
@@ -441,6 +458,10 @@ class SyncConcurrencyAndReconciliationTest {
         val res = coordinator.resolveOperation(op.operationId, ResolutionAction.AcceptServerState)
         assertTrue(res is ResolutionResult.Resolved)
         assertFalse(repository.observeBlockedQueueStatus().first().hasBlockedOperations)
+        assertEquals(
+            SyncStatus.DISCARDED,
+            repository.observeSyncOperations().first().single { it.operationId == op.operationId }.status
+        )
 
         val product = (repository.getProducts() as DomainResult.Success).data.first { it.id == ProductId("P001") }
         assertEquals(Quantity(95), product.quantity)
@@ -486,6 +507,10 @@ class SyncConcurrencyAndReconciliationTest {
 
         val resolved = coordinator.resolveOperation(badOp.operationId, ResolutionAction.DiscardLocalIntent)
         assertTrue(resolved is ResolutionResult.Resolved)
+        assertEquals(
+            SyncStatus.DISCARDED,
+            repository.observeSyncOperations().first().single { it.operationId == badOp.operationId }.status
+        )
 
         val next = coordinator.synchronize(SyncTrigger.MANUAL)
         assertEquals(1, next.syncedCount)

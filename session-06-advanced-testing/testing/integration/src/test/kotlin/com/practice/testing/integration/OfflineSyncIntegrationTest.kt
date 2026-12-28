@@ -313,7 +313,8 @@ class OfflineSyncIntegrationTest {
                 remote = remote,
                 clock = clock,
                 idGenerator = FakeOperationIdGenerator("recover"),
-                ownerInstanceId = "new-owner"
+                ownerInstanceId = "new-owner",
+                ownerRegistry = ActiveSyncOwnerRegistry()
             )
             val recoveredCount = coordinator2.recoverInterruptedOperations()
             assertEquals(1, recoveredCount)
@@ -342,10 +343,9 @@ class OfflineSyncIntegrationTest {
         repository.updateStock(ProductId("P001"), Quantity(75))
         repository.updateStock(ProductId("P001"), Quantity(60))
 
-        // Each pass claims the single head operation per product; loop until drained.
-        repeat(3) {
-            coordinator.synchronize(SyncTrigger.LOCAL_MUTATION)
-        }
+        // P1-012: Single synchronization pass drains all 3 eligible operations in FIFO order.
+        val summary = coordinator.synchronize(SyncTrigger.LOCAL_MUTATION)
+        assertEquals(3, summary.syncedCount)
 
         assertEquals(listOf("op-1", "op-2", "op-3"), remote.submittedOperationIds)
         assertEquals(60, remote.getServerSnapshot("P001")?.quantity)
