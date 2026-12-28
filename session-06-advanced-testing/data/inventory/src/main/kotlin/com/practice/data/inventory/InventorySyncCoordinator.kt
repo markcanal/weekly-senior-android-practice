@@ -12,7 +12,6 @@ import com.practice.core.domain.inventory.SyncSummary
 import com.practice.core.domain.inventory.SyncTrigger
 import com.practice.core.domain.inventory.SynchronizationGateway
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
@@ -60,7 +59,7 @@ class InventorySyncCoordinator(
     private val clock: Clock,
     private val idGenerator: OperationIdGenerator,
     private val ownerInstanceId: String,
-    private val ownerRegistry: ActiveSyncOwnerRegistry = ActiveSyncOwnerRegistry(),
+    private val ownerRegistry: ActiveSyncOwnerRegistry,
     private val baseBackoffMillis: Long = DEFAULT_BASE_BACKOFF_MS,
     private val maxBackoffMillis: Long = DEFAULT_MAX_BACKOFF_MS
 ) : SynchronizationGateway {
@@ -70,7 +69,6 @@ class InventorySyncCoordinator(
     private val metadataDao = database.syncMetadataDao()
 
     private val syncMutex = Mutex()
-    private val refreshOrderCounter = AtomicLong(0L)
 
     /**
      * Recovers `IN_PROGRESS` operations abandoned by crashed/terminated prior owners
@@ -103,114 +101,161 @@ class InventorySyncCoordinator(
         var blocked = 0
         var alreadyProcessed = 0
 
-        val now = clock.nowEpochMs()
-        val heads = operationDao.getHeadOperationPerProduct()
+        val blockedProductsCounted = mutableSetOf<String>()
+        val deferredProductsThisPass = mutableSetOf<String>()
 
-        for (head in heads) {
-            val status = SyncStatus.valueOf(head.status)
-            if (status == SyncStatus.FAILED_PERMANENT || status == SyncStatus.CONFLICT) {
-                blocked++
-                continue
-            }
-            if (status == SyncStatus.FAILED_RETRYABLE && head.nextRetryAtEpochMs > now) {
-                continue
-            }
+        // P1-012: Drain all eligible operations in strict per-product FIFO order within one pass.
+        // Products whose head is blocked, not yet retry-eligible, claimed elsewhere, or fails in this
+        // pass are added to deferredProductsThisPass so we never loop infinitely on them.
+        while (true) {
+            val now = clock.nowEpochMs()
+            val heads = operationDao.getHeadOperationPerProduct()
+            var progressed = false
 
-            // Atomic claim inside a single Room transaction verifies:
-            // status eligibility + expired backoff + no earlier unresolved op + unowned claim_token (P1-009).
-            val claimToken = idGenerator.nextId()
-            val claimedOp = database.withTransaction {
-                val updated = operationDao.tryClaimOperation(
-                    operationId = head.operationId,
-                    claimToken = claimToken,
-                    ownerInstanceId = ownerInstanceId,
-                    nowEpochMs = clock.nowEpochMs()
-                )
-                if (updated == 1) {
-                    operationDao.getByOperationId(head.operationId)?.toDomain()
-                } else {
-                    null
+            for (head in heads) {
+                if (head.productId in deferredProductsThisPass) continue
+
+                val status = SyncStatus.valueOf(head.status)
+                if (status == SyncStatus.FAILED_PERMANENT || status == SyncStatus.CONFLICT) {
+                    if (blockedProductsCounted.add(head.productId)) blocked++
+                    deferredProductsThisPass.add(head.productId)
+                    continue
                 }
-            } ?: continue
+                if (status == SyncStatus.FAILED_RETRYABLE && head.nextRetryAtEpochMs > now) {
+                    deferredProductsThisPass.add(head.productId)
+                    continue
+                }
 
-            claimed++
+                // P1-016: Track claim token across the ENTIRE claim -> submit -> persist lifecycle
+                // so cancellation or unexpected failure at any boundary releases the claim conditionally
+                // without losing the original operationId.
+                val claimToken = idGenerator.nextId()
+                var claimCommitted = false
 
-            val response = try {
-                remote.submitStockUpdate(claimedOp)
-            } catch (ce: CancellationException) {
-                // Release claim safely to FAILED_RETRYABLE on cancellation, then rethrow immediately.
-                withContext(NonCancellable) {
-                    database.withTransaction {
-                        operationDao.markRetryableIfClaimed(
-                            operationId = claimedOp.operationId,
+                try {
+                    // Atomic claim inside a single Room transaction verifies:
+                    // status eligibility + expired backoff + no earlier unresolved op + unowned claim_token (P1-009).
+                    val claimedOp = database.withTransaction {
+                        val updated = operationDao.tryClaimOperation(
+                            operationId = head.operationId,
                             claimToken = claimToken,
-                            nextRetryAtEpochMs = clock.nowEpochMs(),
-                            errorMessage = "Cancelled before acknowledgement"
+                            ownerInstanceId = ownerInstanceId,
+                            nowEpochMs = clock.nowEpochMs()
+                        )
+                        if (updated == 1) {
+                            operationDao.getByOperationId(head.operationId)?.toDomain()
+                        } else {
+                            null
+                        }
+                    }
+
+                    if (claimedOp == null) {
+                        deferredProductsThisPass.add(head.productId)
+                        continue
+                    }
+                    claimCommitted = true
+                    claimed++
+
+                    val response = try {
+                        remote.submitStockUpdate(claimedOp)
+                    } catch (io: IOException) {
+                        RemoteStockUpdateResponse.RetryableFailure(
+                            code = -1,
+                            message = io.message ?: "Network unavailable"
                         )
                     }
-                }
-                throw ce
-            } catch (io: IOException) {
-                RemoteStockUpdateResponse.RetryableFailure(
-                    code = -1,
-                    message = io.message ?: "Network unavailable"
-                )
-            }
 
-            when (response) {
-                is RemoteStockUpdateResponse.Acknowledged -> {
-                    val applied = applyAcknowledgement(
-                        operationId = claimedOp.operationId,
-                        operationSequence = claimedOp.sequenceNumber,
-                        productId = claimedOp.productId.value,
+                    when (response) {
+                        is RemoteStockUpdateResponse.Acknowledged -> {
+                            val applied = applyAcknowledgement(
+                                operationId = claimedOp.operationId,
+                                operationSequence = claimedOp.sequenceNumber,
+                                productId = claimedOp.productId.value,
+                                claimToken = claimToken,
+                                serverRevision = response.serverRevision
+                            )
+                            if (applied) {
+                                synced++
+                                // Allow the drain loop to advance to this product's next FIFO operation.
+                                progressed = true
+                            } else {
+                                alreadyProcessed++
+                                deferredProductsThisPass.add(head.productId)
+                            }
+                        }
+
+                        is RemoteStockUpdateResponse.RetryableFailure -> {
+                            val backoff = computeBackoffMillis(claimedOp.attemptCount)
+                            val updated = database.withTransaction {
+                                operationDao.markRetryableIfClaimed(
+                                    operationId = claimedOp.operationId,
+                                    claimToken = claimToken,
+                                    nextRetryAtEpochMs = clock.nowEpochMs() + backoff,
+                                    errorMessage = response.message
+                                )
+                            }
+                            if (updated == 1) retryableFailures++ else alreadyProcessed++
+                            deferredProductsThisPass.add(head.productId)
+                        }
+
+                        is RemoteStockUpdateResponse.PermanentFailure -> {
+                            val updated = database.withTransaction {
+                                operationDao.markTerminalIfClaimed(
+                                    operationId = claimedOp.operationId,
+                                    claimToken = claimToken,
+                                    terminalStatus = SyncStatus.FAILED_PERMANENT.name,
+                                    errorMessage = "HTTP ${response.code}: ${response.message}"
+                                )
+                            }
+                            if (updated == 1) permanentFailures++ else alreadyProcessed++
+                            deferredProductsThisPass.add(head.productId)
+                        }
+
+                        is RemoteStockUpdateResponse.Conflict -> {
+                            val updated = database.withTransaction {
+                                operationDao.markTerminalIfClaimed(
+                                    operationId = claimedOp.operationId,
+                                    claimToken = claimToken,
+                                    terminalStatus = SyncStatus.CONFLICT.name,
+                                    errorMessage = "HTTP ${response.code}: ${response.message}",
+                                    serverQuantity = response.serverQuantity,
+                                    serverRevision = response.serverRevision
+                                )
+                            }
+                            if (updated == 1) conflicts++ else alreadyProcessed++
+                            deferredProductsThisPass.add(head.productId)
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    // Best-effort conditional release even if cancellation happened during claim commit,
+                    // after remote acceptance, before ACK persistence, or during failure persistence.
+                    // Conditional on claim_token so it is a guaranteed no-op if claim never committed
+                    // or if ACK/terminal status already committed.
+                    releaseClaimSafely(
+                        operationId = head.operationId,
                         claimToken = claimToken,
-                        serverRevision = response.serverRevision
+                        errorMessage = if (claimCommitted) {
+                            "Cancelled before local outcome persisted"
+                        } else {
+                            "Cancelled during claim acquisition"
+                        }
                     )
-                    if (applied) synced++ else alreadyProcessed++
-                }
-
-                is RemoteStockUpdateResponse.RetryableFailure -> {
-                    val backoff = computeBackoffMillis(claimedOp.attemptCount)
-                    val updated = database.withTransaction {
-                        operationDao.markRetryableIfClaimed(
-                            operationId = claimedOp.operationId,
-                            claimToken = claimToken,
-                            nextRetryAtEpochMs = clock.nowEpochMs() + backoff,
-                            errorMessage = response.message
-                        )
-                    }
-                    if (updated == 1) retryableFailures++ else alreadyProcessed++
-                }
-
-                is RemoteStockUpdateResponse.PermanentFailure -> {
-                    val updated = database.withTransaction {
-                        operationDao.markTerminalIfClaimed(
-                            operationId = claimedOp.operationId,
-                            claimToken = claimToken,
-                            terminalStatus = SyncStatus.FAILED_PERMANENT.name,
-                            errorMessage = "HTTP ${response.code}: ${response.message}"
-                        )
-                    }
-                    if (updated == 1) permanentFailures++ else alreadyProcessed++
-                }
-
-                is RemoteStockUpdateResponse.Conflict -> {
-                    val updated = database.withTransaction {
-                        operationDao.markTerminalIfClaimed(
-                            operationId = claimedOp.operationId,
-                            claimToken = claimToken,
-                            terminalStatus = SyncStatus.CONFLICT.name,
-                            errorMessage = "HTTP ${response.code}: ${response.message}",
-                            serverQuantity = response.serverQuantity,
-                            serverRevision = response.serverRevision
-                        )
-                    }
-                    if (updated == 1) conflicts++ else alreadyProcessed++
+                    throw ce
+                } catch (t: Throwable) {
+                    releaseClaimSafely(
+                        operationId = head.operationId,
+                        claimToken = claimToken,
+                        errorMessage = t.message ?: "Unexpected failure during synchronization"
+                    )
+                    throw t
                 }
             }
+
+            if (!progressed) break
         }
 
-        val earliestRetry = operationDao.earliestRetryAt()
+        // P1-019: Compute retry deadline strictly from unowned FAILED_RETRYABLE FIFO heads in the future.
+        val earliestRetry = operationDao.earliestFutureRetryAt(clock.nowEpochMs())
         return SyncSummary(
             trigger = trigger,
             claimedCount = claimed,
@@ -224,11 +269,33 @@ class InventorySyncCoordinator(
         )
     }
 
+    private suspend fun releaseClaimSafely(
+        operationId: String,
+        claimToken: String,
+        errorMessage: String
+    ) {
+        withContext(NonCancellable) {
+            try {
+                database.withTransaction {
+                    operationDao.markRetryableIfClaimed(
+                        operationId = operationId,
+                        claimToken = claimToken,
+                        nextRetryAtEpochMs = clock.nowEpochMs(),
+                        errorMessage = errorMessage
+                    )
+                }
+            } catch (_: Throwable) {
+                // Best-effort release; if DB itself is closed/unusable, rely on startup recovery.
+            }
+        }
+    }
+
     /**
      * Exposed so tests (e.g., IT-19 duplicate/stale ACK) can exercise the exact
      * conditional ACK transition used during synchronization.
      *
      * Never overwrites `products.quantity` (P1-004).
+     * Safely rebases unsubmitted later operations (`attempt_count = 0`) to [serverRevision] (P1-018).
      */
     suspend fun applyAcknowledgement(
         operationId: String,
@@ -253,6 +320,10 @@ class InventorySyncCoordinator(
             serverRevision = serverRevision,
             reconciliationGen = generation
         )
+        operationDao.rebaseUnsubmittedOperations(
+            productId = productId,
+            newBaseServerRevision = serverRevision
+        )
         true
     }
 
@@ -263,10 +334,15 @@ class InventorySyncCoordinator(
      *    so stale or out-of-order responses never revert newer local or synced state (P1-001, P1-008).
      */
     override suspend fun refreshFromRemote(): DomainResult<RefreshSummary> {
-        val refreshOrder = refreshOrderCounter.incrementAndGet()
-        val startMeta = database.withTransaction {
+        // P1-013: Allocate refresh order from persistent storage (sync_metadata row id=2)
+        // so ordering survives coordinator recreation and database close/reopen.
+        val (refreshOrder, startMeta) = database.withTransaction {
             metadataDao.ensureInitialized()
-            metadataDao.get() ?: SyncMetadataEntity()
+            metadataDao.ensureRefreshSequenceInitialized()
+            metadataDao.bumpRefreshSequence()
+            val seq = metadataDao.getRefreshSequence() ?: 1L
+            val meta = metadataDao.get() ?: SyncMetadataEntity()
+            seq to meta
         }
 
         val remoteSnapshots = try {
@@ -281,14 +357,23 @@ class InventorySyncCoordinator(
             val summary = database.withTransaction {
                 metadataDao.ensureInitialized()
                 val currentMeta = metadataDao.get() ?: SyncMetadataEntity()
+
+                // P2-010: Reject the ENTIRE out-of-order stale refresh before inserting
+                // previously unknown products or updating existing rows.
+                if (refreshOrder < currentMeta.lastRefreshOrder) {
+                    return@withTransaction RefreshSummary(
+                        fetchedCount = remoteSnapshots.size,
+                        appliedCount = 0,
+                        skippedUnresolvedCount = 0,
+                        skippedStaleCount = remoteSnapshots.size
+                    )
+                }
+
                 val unresolvedIds = operationDao.getProductIdsWithUnresolvedOps().toSet()
 
                 var applied = 0
                 var skippedUnresolved = 0
                 var skippedStale = 0
-
-                // Drop entire out-of-order overlapping refresh if a newer refresh already committed.
-                val refreshIsOutOfOrder = refreshOrder < currentMeta.lastRefreshOrder
 
                 metadataDao.bumpReconciliationGeneration()
                 val nextGen = metadataDao.get()?.reconciliationGeneration ?: (currentMeta.reconciliationGeneration + 1)
@@ -316,8 +401,7 @@ class InventorySyncCoordinator(
                                 snapshot.lowStockThreshold == existing.lowStockThreshold &&
                                 snapshot.updatedAtEpochMs == existing.updatedAtEpochMs
 
-                        if (refreshIsOutOfOrder ||
-                            isOlderServerRevision ||
+                        if (isOlderServerRevision ||
                             localMutatedSinceRefreshStart ||
                             reconciledAfterRefreshStart
                         ) {
@@ -329,25 +413,28 @@ class InventorySyncCoordinator(
                         }
                     }
 
-                    productDao.upsert(
-                        ProductEntity(
-                            id = snapshot.id,
-                            name = snapshot.name,
-                            quantity = snapshot.quantity,
-                            lowStockThreshold = snapshot.lowStockThreshold,
-                            updatedAtEpochMs = snapshot.updatedAtEpochMs,
-                            localMutationSeq = existing?.localMutationSeq ?: 0L,
-                            lastSyncedOperationSeq = existing?.lastSyncedOperationSeq ?: 0L,
-                            serverRevision = snapshot.serverRevision,
-                            lastReconciliationGen = nextGen
-                        )
+                    val updatedProduct = ProductEntity(
+                        id = snapshot.id,
+                        name = snapshot.name,
+                        quantity = snapshot.quantity,
+                        lowStockThreshold = snapshot.lowStockThreshold,
+                        updatedAtEpochMs = snapshot.updatedAtEpochMs,
+                        localMutationSeq = existing?.localMutationSeq ?: 0L,
+                        lastSyncedOperationSeq = existing?.lastSyncedOperationSeq ?: 0L,
+                        serverRevision = snapshot.serverRevision,
+                        lastReconciliationGen = nextGen
                     )
+                    // Use UPDATE for existing rows so ON DELETE CASCADE on pending_stock_operations
+                    // is never triggered by SQLite's INSERT OR REPLACE semantics.
+                    if (existing != null) {
+                        productDao.update(updatedProduct)
+                    } else {
+                        productDao.upsert(updatedProduct)
+                    }
                     applied++
                 }
 
-                if (!refreshIsOutOfOrder) {
-                    metadataDao.advanceLastRefreshOrder(refreshOrder)
-                }
+                metadataDao.advanceLastRefreshOrder(refreshOrder)
 
                 RefreshSummary(
                     fetchedCount = remoteSnapshots.size,
@@ -365,7 +452,12 @@ class InventorySyncCoordinator(
     }
 
     /**
-     * Explicit resolution policy for `FAILED_PERMANENT` and `CONFLICT` operations (P1-010).
+     * Explicit resolution policy for `FAILED_PERMANENT` and `CONFLICT` operations (P1-010, P1-017).
+     *
+     * Marks rejected/discarded operations as `DISCARDED` (never falsely `SYNCED`).
+     * When no later unresolved operations exist and authoritative server state is known,
+     * reconciles `products.quantity` and `serverRevision`. When authoritative server state
+     * is unavailable, returns `requiresRefresh = true` so callers know a refresh is required.
      */
     override suspend fun resolveOperation(
         operationId: String,
@@ -385,19 +477,36 @@ class InventorySyncCoordinator(
         val unresolvedForProduct = operationDao.countUnresolvedForProduct(op.productId)
         val hasLaterOperations = unresolvedForProduct > 1
 
+        var requiresRefresh = false
+
         when (action) {
-            ResolutionAction.AcceptServerState -> {
-                operationDao.markResolved(operationId, "Resolved: accepted server state")
-                if (!hasLaterOperations && op.conflictServerQuantity != null && op.conflictServerRevision != null) {
-                    val existing = productDao.getById(op.productId)
-                    if (existing != null) {
-                        productDao.upsert(
-                            existing.copy(
-                                quantity = op.conflictServerQuantity,
-                                serverRevision = maxOf(existing.serverRevision, op.conflictServerRevision),
-                                lastReconciliationGen = gen
+            ResolutionAction.AcceptServerState,
+            ResolutionAction.DiscardLocalIntent -> {
+                val note = if (action is ResolutionAction.AcceptServerState) {
+                    "Resolved: accepted server state"
+                } else {
+                    "Resolved: local intent discarded"
+                }
+                operationDao.markDiscarded(operationId, note)
+
+                if (!hasLaterOperations) {
+                    if (op.conflictServerQuantity != null && op.conflictServerRevision != null) {
+                        val existing = productDao.getById(op.productId)
+                        if (existing != null) {
+                            // Use UPDATE (not REPLACE) so SQLite does not DELETE+INSERT and
+                            // cascade-delete the DISCARDED operation audit row.
+                            productDao.update(
+                                existing.copy(
+                                    quantity = op.conflictServerQuantity,
+                                    serverRevision = maxOf(existing.serverRevision, op.conflictServerRevision),
+                                    lastReconciliationGen = gen
+                                )
                             )
-                        )
+                        }
+                    } else {
+                        // Authoritative server quantity is not stored locally (e.g. FAILED_PERMANENT
+                        // 422 response without server snapshot). Caller must run refreshFromRemote().
+                        requiresRefresh = true
                     }
                 } else if (op.conflictServerRevision != null) {
                     productDao.recordOperationAcknowledgement(
@@ -406,11 +515,11 @@ class InventorySyncCoordinator(
                         serverRevision = op.conflictServerRevision,
                         reconciliationGen = gen
                     )
+                    operationDao.rebaseUnsubmittedOperations(
+                        productId = op.productId,
+                        newBaseServerRevision = op.conflictServerRevision
+                    )
                 }
-            }
-
-            ResolutionAction.DiscardLocalIntent -> {
-                operationDao.markResolved(operationId, "Resolved: local intent discarded")
             }
 
             is ResolutionAction.RetryWithCorrectedQuantity -> {
@@ -442,7 +551,8 @@ class InventorySyncCoordinator(
 
         ResolutionResult.Resolved(
             operationId = operationId,
-            productId = com.practice.core.domain.inventory.ProductId(op.productId)
+            productId = com.practice.core.domain.inventory.ProductId(op.productId),
+            requiresRefresh = requiresRefresh
         )
     }
 

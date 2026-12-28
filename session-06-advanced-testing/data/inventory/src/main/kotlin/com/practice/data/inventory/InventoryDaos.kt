@@ -82,13 +82,13 @@ interface PendingStockOperationDao {
     @Query("SELECT * FROM pending_stock_operations WHERE operation_id = :operationId LIMIT 1")
     suspend fun getByOperationId(operationId: String): PendingStockOperationEntity?
 
-    @Query("SELECT * FROM pending_stock_operations WHERE product_id = :productId AND status != 'SYNCED' ORDER BY sequence_number ASC")
+    @Query("SELECT * FROM pending_stock_operations WHERE product_id = :productId AND status NOT IN ('SYNCED', 'DISCARDED') ORDER BY sequence_number ASC")
     suspend fun getUnresolvedForProduct(productId: String): List<PendingStockOperationEntity>
 
-    @Query("SELECT COUNT(*) FROM pending_stock_operations WHERE product_id = :productId AND status != 'SYNCED'")
+    @Query("SELECT COUNT(*) FROM pending_stock_operations WHERE product_id = :productId AND status NOT IN ('SYNCED', 'DISCARDED')")
     suspend fun countUnresolvedForProduct(productId: String): Int
 
-    @Query("SELECT DISTINCT product_id FROM pending_stock_operations WHERE status != 'SYNCED'")
+    @Query("SELECT DISTINCT product_id FROM pending_stock_operations WHERE status NOT IN ('SYNCED', 'DISCARDED')")
     suspend fun getProductIdsWithUnresolvedOps(): List<String>
 
     /**
@@ -101,7 +101,7 @@ interface PendingStockOperationDao {
         INNER JOIN (
             SELECT product_id, MIN(sequence_number) AS min_seq
             FROM pending_stock_operations
-            WHERE status != 'SYNCED'
+            WHERE status NOT IN ('SYNCED', 'DISCARDED')
             GROUP BY product_id
         ) head ON o.product_id = head.product_id AND o.sequence_number = head.min_seq
         ORDER BY o.sequence_number ASC
@@ -130,7 +130,7 @@ interface PendingStockOperationDao {
           AND NOT EXISTS (
               SELECT 1 FROM pending_stock_operations earlier
               WHERE earlier.product_id = pending_stock_operations.product_id
-                AND earlier.status != 'SYNCED'
+                AND earlier.status NOT IN ('SYNCED', 'DISCARDED')
                 AND earlier.sequence_number < pending_stock_operations.sequence_number
           )
         """
@@ -202,10 +202,14 @@ interface PendingStockOperationDao {
         serverRevision: Long? = null
     ): Int
 
+    /**
+     * Marks a rejected or conflicting operation as explicitly DISCARDED rather than
+     * falsely reporting it as SYNCED (P1-017).
+     */
     @Query(
         """
         UPDATE pending_stock_operations
-        SET status = 'SYNCED',
+        SET status = 'DISCARDED',
             claim_token = NULL,
             owner_instance_id = NULL,
             last_error = :resolutionNote
@@ -213,9 +217,31 @@ interface PendingStockOperationDao {
           AND status IN ('FAILED_PERMANENT', 'CONFLICT')
         """
     )
-    suspend fun markResolved(
+    suspend fun markDiscarded(
         operationId: String,
         resolutionNote: String
+    ): Int
+
+    /**
+     * Safely rebases unsubmitted later operations (`attempt_count = 0 AND status = 'PENDING'`)
+     * to the newly acknowledged server revision so sequential offline updates do not falsely
+     * trigger optimistic concurrency conflicts (P1-018).
+     * Never mutates an already-submitted operation's payload or base revision.
+     */
+    @Query(
+        """
+        UPDATE pending_stock_operations
+        SET base_server_revision = :newBaseServerRevision
+        WHERE product_id = :productId
+          AND status = 'PENDING'
+          AND attempt_count = 0
+          AND claim_token IS NULL
+          AND base_server_revision < :newBaseServerRevision
+        """
+    )
+    suspend fun rebaseUnsubmittedOperations(
+        productId: String,
+        newBaseServerRevision: Long
     ): Int
 
     @Query(
@@ -226,6 +252,7 @@ interface PendingStockOperationDao {
             status = 'PENDING',
             attempt_count = 0,
             next_retry_at_epoch_ms = :nowEpochMs,
+            base_server_revision = COALESCE(conflict_server_revision, base_server_revision),
             last_error = NULL,
             claim_token = NULL,
             owner_instance_id = NULL,
@@ -265,8 +292,27 @@ interface PendingStockOperationDao {
     )
     suspend fun recoverAllInProgress(): Int
 
-    @Query("SELECT MIN(next_retry_at_epoch_ms) FROM pending_stock_operations WHERE status = 'FAILED_RETRYABLE'")
-    suspend fun earliestRetryAt(): Long?
+    /**
+     * Computes the earliest retry deadline strictly among **unowned FIFO queue heads**
+     * in `FAILED_RETRYABLE` state (P1-019). Blocked queues (`FAILED_PERMANENT`, `CONFLICT`)
+     * and operations owned by other coordinators never produce zero-delay retry loops.
+     */
+    @Query(
+        """
+        SELECT MIN(o.next_retry_at_epoch_ms)
+        FROM pending_stock_operations o
+        INNER JOIN (
+            SELECT product_id, MIN(sequence_number) AS min_seq
+            FROM pending_stock_operations
+            WHERE status NOT IN ('SYNCED', 'DISCARDED')
+            GROUP BY product_id
+        ) head ON o.product_id = head.product_id AND o.sequence_number = head.min_seq
+        WHERE o.status = 'FAILED_RETRYABLE'
+          AND o.claim_token IS NULL
+          AND o.next_retry_at_epoch_ms > :nowEpochMs
+        """
+    )
+    suspend fun earliestFutureRetryAt(nowEpochMs: Long): Long?
 }
 
 @Dao
@@ -274,8 +320,19 @@ interface SyncMetadataDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun ensureInitialized(entity: SyncMetadataEntity = SyncMetadataEntity())
 
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun ensureRefreshSequenceInitialized(
+        entity: SyncMetadataEntity = SyncMetadataEntity(id = REFRESH_SEQUENCE_ROW_ID)
+    )
+
     @Query("SELECT * FROM sync_metadata WHERE id = 1 LIMIT 1")
     suspend fun get(): SyncMetadataEntity?
+
+    @Query("SELECT last_refresh_order FROM sync_metadata WHERE id = 2 LIMIT 1")
+    suspend fun getRefreshSequence(): Long?
+
+    @Query("UPDATE sync_metadata SET last_refresh_order = last_refresh_order + 1 WHERE id = 2")
+    suspend fun bumpRefreshSequence()
 
     @Query(
         """
@@ -292,4 +349,13 @@ interface SyncMetadataDao {
 
     @Query("UPDATE sync_metadata SET last_refresh_order = :refreshOrder WHERE id = 1 AND :refreshOrder > last_refresh_order")
     suspend fun advanceLastRefreshOrder(refreshOrder: Long)
+
+    companion object {
+        /**
+         * Row `id = 2` stores the persistent monotonic refresh-start sequence so
+         * refresh ordering survives coordinator recreation and database close/reopen
+         * without requiring a Room schema bump beyond v2 (P1-013).
+         */
+        const val REFRESH_SEQUENCE_ROW_ID = 2
+    }
 }

@@ -33,7 +33,8 @@ class OfflineFirstInventoryRepository(
     private val idGenerator: OperationIdGenerator,
     private val writeInterceptor: LocalWriteInterceptor? = null,
     private val afterProductUpdateHook: (suspend () -> Unit)? = null,
-    private val onLocalMutationCommitted: (() -> Unit)? = null
+    private val onLocalMutationCommitted: (() -> Unit)? = null,
+    private val onNotificationError: ((Throwable) -> Unit)? = null
 ) : InventoryRepository {
 
     private val productDao = database.productDao()
@@ -126,7 +127,15 @@ class OfflineFirstInventoryRepository(
         }
 
         if (result is StockUpdateResult.AcceptedLocally) {
-            onLocalMutationCommitted?.invoke()
+            // P2-008: post-commit notification failures must never convert a committed
+            // local write into a persistence failure or trigger duplicate retries.
+            try {
+                onLocalMutationCommitted?.invoke()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                onNotificationError?.invoke(t)
+            }
         }
         return result
     }

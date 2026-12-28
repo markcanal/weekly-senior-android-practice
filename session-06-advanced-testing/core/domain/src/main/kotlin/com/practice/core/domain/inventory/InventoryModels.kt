@@ -90,6 +90,7 @@ enum class SyncStatus {
     PENDING,
     IN_PROGRESS,
     SYNCED,
+    DISCARDED,
     FAILED_RETRYABLE,
     FAILED_PERMANENT,
     CONFLICT
@@ -137,7 +138,7 @@ data class PendingStockOperation(
     val ownerInstanceId: String? = null
 ) {
     val isUnresolved: Boolean
-        get() = status != SyncStatus.SYNCED
+        get() = status != SyncStatus.SYNCED && status != SyncStatus.DISCARDED
 
     val isBlockedTerminal: Boolean
         get() = status == SyncStatus.FAILED_PERMANENT || status == SyncStatus.CONFLICT
@@ -183,7 +184,11 @@ sealed interface ResolutionAction {
 }
 
 sealed interface ResolutionResult {
-    data class Resolved(val operationId: String, val productId: ProductId) : ResolutionResult
+    data class Resolved(
+        val operationId: String,
+        val productId: ProductId,
+        val requiresRefresh: Boolean = false
+    ) : ResolutionResult
     data class NotFound(val operationId: String) : ResolutionResult
     data class InvalidState(val operationId: String, val currentStatus: SyncStatus) : ResolutionResult
 }
