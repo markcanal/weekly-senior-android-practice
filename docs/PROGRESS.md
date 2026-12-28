@@ -22,7 +22,7 @@ This file is the source of truth for progress across the 12-week program.
 | 03 | Advanced Kotlin: Type-Safe Domain Modeling | Material available | Not assessed | Static review completed | Audit flagged `catch (e: Throwable)` swallowing `CancellationException` in sample ACL |
 | 04 | Jetpack Compose State Ownership | Material available | Not assessed | Static review completed | Strong UDF + `SavedStateHandle` + `flatMapLatest` test coverage |
 | 05 | Dependency Injection with Hilt | Material available | Not assessed | Static review completed | Minor audit items: unused import, ignored `AuthViewModel` failure branch, `OkHttpClient` pool sharing |
-| 06 | Advanced Android Testing | Material available | Not assessed | Static review only | Added from delivered brief with contract, offline-sync, and deterministic tests |
+| 06 | Advanced Android Testing | Material available | Not assessed | Gradle `check` + `verifyArchitectureBoundaries` + `compileDebugAndroidTestKotlin` passed (89 distinct / 168 executions) | PR #1 review fixes P1-012–019 & P2-008–010 complete; Room v1→v2 schemas; `ON DELETE CASCADE` replace fix; instrumented `androidTest` compiled only (no device) |
 | 07 | Android Performance Engineering | Material available | Not assessed | Static review only | Added from delivered brief with audit report, startup/leak/Compose refactors, and Macrobenchmark sample |
 | 08 | Android System Design | Not started | Not assessed | Pending | Upcoming |
 | 09 | Advanced Coroutines and Flow | Not started | Not assessed | Pending | Upcoming |

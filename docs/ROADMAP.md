@@ -13,7 +13,7 @@ This roadmap tracks the full 12-week engineering progression from deterministic 
 | 03 | `session-03-type-safe-domain-modeling` | Advanced Kotlin: Type-Safe Domain Modeling | Advanced | Sealed hierarchies, covariance (`out T`), `@JvmInline`, error boundaries | Documented |
 | 04 | `session-04-compose-state-ownership` | Jetpack Compose State Ownership | Advanced | State hoisting, UDF, recomposition stability, lifecycle collection | Documented |
 | 05 | `session-05-hilt-dependency-injection` | Dependency Injection with Hilt | Advanced | Component scopes, lifecycle ownership, `@Binds` vs `@Provides`, qualifiers | Documented |
-| 06 | `session-06-advanced-testing` | Advanced Android Testing | Advanced | Test pyramid, repository contracts, offline sync integration, architecture checks | Documented |
+| 06 | `session-06-advanced-testing` | Advanced Android Testing | Advanced | Test pyramid, Room persistence, repository contracts, offline sync integration, architecture checks | Implemented (isolated Gradle build) |
 | 07 | `session-07-performance-engineering` | Android Performance Engineering | Advanced | Profiling, memory leaks, startup optimization, rendering, DB performance | Documented |
 | 08 | `session-08-android-system-design` | Android System Design | Advanced | Offline-first architecture, synchronization, conflict resolution | Upcoming |
 | 09 | `session-09-advanced-concurrency` | Advanced Coroutines and Flow | Advanced | Structured concurrency, race conditions, backpressure | Upcoming |
